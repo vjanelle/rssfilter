@@ -1,0 +1,13 @@
+{
+  "name": "rssfilter-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "go mod tidy && go run github.com/syumai/workers-go/cmd/workers-assets-gen@v0.36.0 -mode=go && cross-env GOOS=js GOARCH=wasm go build -o ./build/app.wasm .",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "cross-env": "^10.1.0",
+    "wrangler": "^4.159.0"
+  }
+}

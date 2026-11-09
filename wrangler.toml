@@ -1,0 +1,6 @@
+name = "rssfilter"
+main = "./build/worker.mjs"
+compatibility_date = "2026-11-09"
+
+[build]
+command = "npm run build"
