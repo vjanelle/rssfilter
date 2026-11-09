@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -56,6 +60,10 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 
 func handleProxyFeed(w http.ResponseWriter, r *http.Request) {
 	cfg := configFromRequest(r)
+	if err := validateFeedURL(cfg.FeedURL); err != nil {
+		http.Error(w, "Invalid feed URL", http.StatusBadRequest)
+		return
+	}
 
 	xmlBytes, status, err := fetch(cfg.FeedURL)
 	if err != nil {
@@ -92,7 +100,39 @@ func handleProxyFeed(w http.ResponseWriter, r *http.Request) {
 }
 
 func fetch(url string) ([]byte, int, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
+	transport := &http.Transport{
+		Proxy: nil, // Do not let environment proxy settings bypass destination checks.
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if !isPublicIP(ip) {
+					return nil, fmt.Errorf("feed host resolves to a non-public IP address")
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("feed host has no IP addresses")
+			}
+			dialer := &net.Dialer{Timeout: 10 * time.Second}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateFeedURL(req.URL.String())
+		},
+	}
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, 0, err
@@ -111,6 +151,40 @@ func fetch(url string) ([]byte, int, error) {
 	}
 
 	return b, resp.StatusCode, nil
+}
+
+func validateFeedURL(raw string) error {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("feed URL must be an HTTP(S) URL without credentials")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !isPublicIP(net.IPAddr{IP: net.ParseIP(ip.String())}) {
+		return fmt.Errorf("feed URL must not target a non-public IP address")
+	}
+	return nil
+}
+
+func isPublicIP(addr net.IPAddr) bool {
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	blocked := []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001:db8::/32"),
+	}
+	for _, prefix := range blocked {
+		if prefix.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 type RequestConfig struct {
