@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"log"
 	"net"
@@ -14,8 +17,20 @@ import (
 	"github.com/beevik/etree"
 )
 
-const fallbackFeedURL = "https://boingboing.net/feed"
-const fallbackBlockedCreators = "Boing Boing's Shop"
+const (
+	fallbackFeedURL         = "https://boingboing.net/feed"
+	fallbackBlockedCreators = "Boing Boing's Shop"
+	maxFeedBytes            = 8 << 20 // 8 MiB of feed response data.
+)
+
+var errFeedTooLarge = errors.New("upstream RSS feed exceeds size limit")
+
+var rootPage = template.Must(template.New("root").Parse(`<h1>RSS Feed Proxy</h1>
+<p>Use <code>/proxy/feed</code> to get a filtered RSS feed.</p>
+<p>Example: <a href="{{.Example}}">{{.Example}}</a></p>
+<p>Blocked creators: <strong>{{.Creators}}</strong></p>
+{{if .Categories}}<p>Blocked categories: <strong>{{.Categories}}</strong></p>
+{{end}}`))
 
 type FilterConfig struct {
 	BlockedCreators   []string
@@ -32,13 +47,18 @@ func main() {
 
 func handleRoot(w http.ResponseWriter, r *http.Request) {
 	cfg := configFromRequest(r)
+	example := url.URL{
+		Path:     "/proxy/feed",
+		RawQuery: url.Values{"url": {cfg.FeedURL}}.Encode(),
+	}
+	data := struct{ Example, Creators, Categories string }{
+		Example:    example.String(),
+		Creators:   strings.Join(cfg.Filter.BlockedCreators, ", "),
+		Categories: strings.Join(cfg.Filter.BlockedCategories, ", "),
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, "<h1>RSS Feed Proxy</h1>\n")
-	_, _ = io.WriteString(w, "<p>Use <code>/proxy/feed</code> to get a filtered RSS feed.</p>\n")
-	_, _ = io.WriteString(w, fmt.Sprintf("<p>Example: <a href=\"/proxy/feed?url=%s\">/proxy/feed?url=%s</a></p>\n", cfg.FeedURL, cfg.FeedURL))
-	_, _ = io.WriteString(w, fmt.Sprintf("<p>Blocked creators: <strong>%s</strong></p>\n", strings.Join(cfg.Filter.BlockedCreators, ", ")))
-	if len(cfg.Filter.BlockedCategories) > 0 {
-		_, _ = io.WriteString(w, fmt.Sprintf("<p>Blocked categories: <strong>%s</strong></p>\n", strings.Join(cfg.Filter.BlockedCategories, ", ")))
+	if err := rootPage.Execute(w, data); err != nil {
+		log.Printf("render root page: %v", err)
 	}
 }
 
@@ -49,7 +69,11 @@ func handleProxyFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	xmlBytes, status, err := fetch(cfg.FeedURL)
+	xmlBytes, status, err := fetch(r.Context(), cfg.FeedURL)
+	if errors.Is(err, errFeedTooLarge) {
+		http.Error(w, "Upstream RSS feed exceeds size limit", http.StatusBadGateway)
+		return
+	}
 	if err != nil {
 		log.Printf("fetch error url=%s: %v", cfg.FeedURL, err)
 		http.Error(w, "Error fetching RSS feed", http.StatusBadGateway)
@@ -83,7 +107,7 @@ func handleProxyFeed(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
-func fetch(url string) ([]byte, int, error) {
+func fetch(ctx context.Context, feedURL string) ([]byte, int, error) {
 	client := newHTTPClient()
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
@@ -91,7 +115,7 @@ func fetch(url string) ([]byte, int, error) {
 		}
 		return validateFeedURL(req.URL.String())
 	}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -103,12 +127,25 @@ func fetch(url string) ([]byte, int, error) {
 	}
 	defer resp.Body.Close()
 
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, resp.StatusCode, err
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, nil
 	}
+	if resp.ContentLength > maxFeedBytes {
+		return nil, resp.StatusCode, errFeedTooLarge
+	}
+	b, err := readFeedBody(resp.Body, maxFeedBytes)
+	return b, resp.StatusCode, err
+}
 
-	return b, resp.StatusCode, nil
+func readFeedBody(body io.Reader, maxBytes int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, errFeedTooLarge
+	}
+	return b, nil
 }
 
 func validateFeedURL(raw string) error {

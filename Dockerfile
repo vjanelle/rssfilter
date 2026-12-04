@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 
 WORKDIR /app
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . ./
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/rssproxy ./
+RUN CGO_ENABLED=0 GOOS=linux go build -mod=readonly -o /out/rssproxy ./
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
