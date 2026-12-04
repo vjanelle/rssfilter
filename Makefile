@@ -8,17 +8,18 @@ GINKGO_BIN := $(shell go env GOPATH)/bin/ginkgo
 ginkgo-install:
 	@if [ ! -x "$(GINKGO_BIN)" ]; then \
 		echo "Installing ginkgo CLI to $(GINKGO_BIN)"; \
-		go install $(GINKGO_PKG)@latest; \
+		go install $(GINKGO_PKG); \
 	else \
 		echo "ginkgo CLI already installed at $(GINKGO_BIN)"; \
 	fi
 
 # Run tests with the ginkgo test runner.
 ginkgo:
-	@go run $(GINKGO_PKG)@latest -r
+	@go run $(GINKGO_PKG) -r
 
 # Standard 'make test'
-test: ginkgo
+test:
+	go test -mod=readonly ./...
 
 tidy:
 	go mod tidy
